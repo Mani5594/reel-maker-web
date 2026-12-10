@@ -1,0 +1,31 @@
+# dependencies / build
+node_modules/
+dist/
+.venv/
+__pycache__/
+.pytest_cache/
+*.tsbuildinfo
+
+# local caches (Remotion bundle, headless Chrome, analysis caches)
+.cache/
+.remotion/
+
+# user data: projects, songs, exports, media
+projects/*
+!projects/.gitkeep
+output/
+*.mp3
+*.wav
+*.m4a
+*.mp4
+*.mov
+*.jpg
+*.jpeg
+*.png
+!app/**/public/**
+
+# misc
+*.log
+.DS_Store
+.env
+.env.*
