@@ -58,7 +58,9 @@ same Remotion composition renders it for preview and export.
   (zoom + focus point) is applied as CSS (`object-position` + `scale` around the same point) by one
   shared function, `frameStyle`, so the framer, the editor preview and the export match. The
   editor's source picker can still go outside the segments (it shows them as green bands).
-- **Photos** are mixed in by `photoMix`, never first or last, always animated.
+- **Photos** are mixed in by `photoMix`, never first or last, always animated. Each photo is used once
+  unless `repeatPhotos` is on; with too few photos the planner caps photo moments (mixed reels) or merges
+  the shortest neighbouring shots (photos only) and returns a `notice` explaining it.
 - **Effects are pure functions of time.** `effects.ts` computes transform/opacity from the frame,
   layer and song hits, so preview equals export and everything is unit-testable.
 
@@ -91,7 +93,7 @@ Look     { grade, vignette, grain }
 | `engine/` (Python, uv) | `analyze.py` song analysis; `analyze_clips.py` per-clip motion, sharpness, faces, scene clusters (cached); `plan.py` arcs, assignment, effects; `evaluate.py` quality metrics; `cli.py` JSON in/out |
 | `app/composition/` | Types, effects, arcs, pure timeline ops (`ops.ts`), Remotion `<Reel>` |
 | `app/server/` | Express: projects, ingest (ffprobe, proxies, thumbs), calls the engine, Remotion export jobs with progress polling |
-| `app/web/` | Wizard (Song, Style, Media), editor (Player, Timeline, Inspector, Media bin), undo/redo, autosave |
+| `app/web/` | Home (create/resume), wizard (Song, Style, Media), editor (Player, Transport, Timeline, Inspector, Media bin), undo/redo, autosave, shared UI kit in `src/ui/` |
 
 Timeline editing logic (move, trim, slip, split, duplicate, snap, validate) lives in `ops.ts` as
 pure, tested functions; the UI only wires pointer events to them.
@@ -100,8 +102,22 @@ pure, tested functions; the UI only wires pointer events to them.
 
 One row per clip (After Effects style), ruler, song-intensity row with hit ticks, zoom
 (slider, buttons, Fit, Ctrl/⌘ + wheel), playhead synced to the Player, snapping to hits, edges
-and playhead, gap highlighting. Inspector edits timing, source start/end, speed, motion and
-effects. Preview uses proxies; export uses full-quality media.
+and playhead, gap highlighting, drag-to-reorder rows. The inspector has collapsible sections
+(Reel settings, Selected clip, Effects & transitions) with timing, source start/end, speed,
+motion, framing and effects. Preview uses proxies; export uses full-quality media.
+
+### UI system ("Studio Console")
+
+The look follows the Stitch designs in `stitch_reel_maker_studio/`: dark glass panels, Space Grotesk
+headings, Inter UI text, Red Hat Mono for numbers, amber reserved for music, coral for errors.
+Tokens and base styles are in `styles.css`; shared components and screens in `theme.css`. Fonts and
+icons are local npm packages, so the app works offline.
+
+Feedback layers, from lightest to heaviest: tooltips (every `title` is restyled by `TooltipHost`),
+toasts (`useToast`, max three, pause on hover, optional Undo/Retry), inline field errors
+(`FieldError` with `aria-invalid`), dismissable error boxes (`ErrorBox`), notice strip under the top
+bar, and confirm dialogs (`ConfirmDialog`: Rebuild, Delete). The editor also has a clip context
+menu and a shortcuts sheet (`?`). Phone and tablet layouts are not designed yet.
 
 ## 7. Verification
 

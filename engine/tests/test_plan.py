@@ -143,3 +143,85 @@ def test_several_segments_of_one_video_are_each_used_and_never_between_them():
         assert inside, l
         hits[inside[0]] += 1
     assert hits[0] > 0 and hits[1] > 0
+
+
+def test_photos_only_plan_is_valid_strict_json():
+    import json
+    from reel_engine.cli import clean
+    from reel_engine.evaluate import evaluate
+
+    p = make_plan(SONG, PHOTOS, 10.0, 30.0, "follow", seed=1)
+    assert p["layers"] and all(l["kind"] == "photo" for l in p["layers"])
+    p["metrics"] = evaluate(p, PHOTOS, SONG)
+    json.dumps(clean(p), allow_nan=False)  # raises on NaN / Infinity
+    assert p["metrics"]["mood_corr"] is None
+
+
+def test_photos_are_not_repeated_by_default():
+    p = make_plan(SONG, VIDEOS + PHOTOS, 10.0, 40.0, "follow", seed=3, photo_mix=0.5)
+    ids = [l["mediaId"] for l in p["layers"] if l["kind"] == "photo"]
+    assert len(ids) == len(set(ids)) and len(ids) <= len(PHOTOS)
+    assert "notice" in p  # asked for more photo moments than there are photos
+
+
+def test_repeat_photos_allows_reuse():
+    p = make_plan(SONG, VIDEOS + PHOTOS, 10.0, 40.0, "follow", seed=3, photo_mix=0.5, repeat_photos=True)
+    ids = [l["mediaId"] for l in p["layers"] if l["kind"] == "photo"]
+    assert len(ids) > len(set(ids)) or len(ids) > len(PHOTOS)
+    assert "notice" not in p
+
+
+def test_photos_only_without_repeat_uses_each_photo_once_with_longer_shots():
+    p = make_plan(SONG, PHOTOS, 10.0, 30.0, "follow", seed=1)
+    ids = [l["mediaId"] for l in p["layers"]]
+    assert sorted(ids) == sorted(set(ids)) and len(ids) <= len(PHOTOS)
+    assert abs(sum(l["dur"] for l in p["layers"]) - 20.0) < 0.1
+    assert p["layers"][-1]["dur"] >= 1.7  # the closing shot survives merging
+    assert "notice" in p
+    q = make_plan(SONG, PHOTOS, 10.0, 30.0, "follow", seed=1, repeat_photos=True)
+    assert len(q["layers"]) > len(p["layers"]) and "notice" not in q
+
+
+def _ids(p):
+    return [l["mediaId"] for l in p["layers"]]
+
+
+def test_manual_order_is_followed_and_opens_and_closes_with_first_and_last():
+    clips = VIDEOS + PHOTOS
+    order = [5, 2, 8, 0, 3]  # v5, v2, p2, v0, v3
+    p = make_plan(SONG, clips, 10.0, 22.0, "wave", seed=1, order=order)
+    ids = _ids(p)
+    assert ids[0] == clips[5]["id"] and ids[-1] == clips[3]["id"]
+    mid = [clips[i]["id"] for i in order[1:-1]]
+    assert ids[1:1 + len(mid)] == mid  # middle items in the user's order
+    assert ids[1 + len(mid)] == mid[0]  # then repeats in order if slots remain
+    assert abs(sum(l["dur"] for l in p["layers"]) - 12.0) < 0.1  # still covers the range
+
+
+def test_manual_order_places_photos_where_the_user_put_them_even_first():
+    clips = VIDEOS + PHOTOS
+    p = make_plan(SONG, clips, 10.0, 25.0, "follow", seed=2, order=[6, 0, 1])
+    assert p["layers"][0]["kind"] == "photo"
+    assert p["layers"][-1]["mediaId"] == clips[1]["id"]
+
+
+def test_manual_order_too_many_items_leaves_some_out_with_a_notice():
+    clips = VIDEOS + PHOTOS
+    p = make_plan(SONG, clips, 10.0, 14.0, "build", seed=1, order=list(range(10)))
+    assert "left out" in p.get("notice", "")
+    assert _ids(p)[0] == clips[0]["id"] and _ids(p)[-1] == clips[9]["id"]
+
+
+def test_manual_order_single_item_fills_the_reel():
+    p = make_plan(SONG, VIDEOS, 10.0, 20.0, "wave", seed=1, order=[3])
+    assert set(_ids(p)) == {"v3"}
+
+
+def test_a_forced_clip_shorter_than_its_slot_slows_down_instead_of_running_out():
+    short = make_clip("short", dur=1.2)
+    clips = [make_clip("a"), short, make_clip("b")]
+    p = make_plan(SONG, clips, 10.0, 16.0, "build", seed=1, order=[0, 1, 2])
+    for l in p["layers"]:
+        if l["mediaId"] == "short":
+            assert l["in"] + l["dur"] * l["speed"] <= 1.2 + 0.2
+            assert l["speed"] >= 0.5

@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { ErrorBox } from "../ui/FieldError";
 import { MAX_FRAME_ZOOM, frameStyle, isDefaultFrame, normalizeFrame, type Frame, type MediaItem, type Segment } from "@reel/composition";
+import { createPortal } from "react-dom";
 import { fmt } from "../components";
+import { Icon } from "../ui/Icon";
 
 interface Props {
   media: MediaItem;
@@ -183,12 +186,26 @@ export function MediaEditor({ media, onSave, onClose }: Props) {
   for (const p of parts) { if (p.in > cur) gaps.push([cur, p.in]); cur = p.out; }
   if (cur < total) gaps.push([cur, total]);
 
-  return (
-    <div className="modal" onClick={onClose}>
-      <div className="modal-box wide" onClick={(e) => e.stopPropagation()}>
-        <h3 title={media.name}>{isVideo ? "🎞" : "🖼"} {media.name}</h3>
+  // Esc closes the editor
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !(e.target as HTMLElement).closest("input")) onClose(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const slider = (label: string, value: string, input: React.ReactNode, hot = false) => (
+    <label className="slider-block"><span className="slider-head"><span className="eyebrow">{label}</span><span className={`mono ${hot ? "accent" : ""}`}>{value}</span></span>{input}</label>
+  );
+
+  return createPortal(
+    <div className="scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="sheet" role="dialog" aria-modal="true" aria-labelledby="me-title">
+        <header className="sheet-head">
+          <h2 id="me-title" title={media.name}>{media.name}<span className="muted mono"> · {isVideo ? fmt(total) : "photo"}</span></h2>
+          <button className="icon-btn" onClick={onClose} aria-label="Close clip editor"><Icon name="close" /></button>
+        </header>
         <div className="me-grid">
-          <div>
+          <div className="me-stage">
             <div className="frame-box" style={{ width: BOX_W, height: BOX_H }} onPointerDown={dragFrame} title="Drag to choose what stays in view">
               {isVideo ? (
                 <video ref={video} src={media.src} muted playsInline preload="auto" style={{ width: "100%", height: "100%", objectFit: "cover", ...frameStyle(part.frame) }} />
@@ -197,12 +214,22 @@ export function MediaEditor({ media, onSave, onClose }: Props) {
               )}
               <div className="safe" aria-hidden />
             </div>
-            <p className="muted center">What you see is the 9:16 reel frame.</p>
+            <p className="muted center">What you see is the 9:16 reel frame. Drag to move the picture.</p>
           </div>
           <div className="me-side">
+            <div className="me-section">
+              <h4>Framing{isVideo && parts.length > 1 ? ` · part ${active + 1}` : ""}</h4>
+              {slider("Zoom", `${Math.round(part.frame.zoom * 100)}%`, <input type="range" min={1} max={MAX_FRAME_ZOOM} step={0.01} value={part.frame.zoom} onChange={(e) => setFrame({ zoom: Number(e.target.value) })} />, true)}
+              {slider("Horizontal", `${Math.round(part.frame.x * 50)}%`, <input type="range" min={-1} max={1} step={0.01} value={part.frame.x} onChange={(e) => setFrame({ x: Number(e.target.value) })} />)}
+              {slider("Vertical", `${Math.round(part.frame.y * 50)}%`, <input type="range" min={-1} max={1} step={0.01} value={part.frame.y} onChange={(e) => setFrame({ y: Number(e.target.value) })} />)}
+              <div><button className="mini-btn" onClick={() => update(active, { frame: { zoom: 1, x: 0, y: 0 } })} disabled={isDefaultFrame(part.frame)}>Reset framing</button></div>
+            </div>
             {isVideo && (
-              <>
-                <h4>Parts of the clip to use</h4>
+              <div className="me-section">
+                <div className="me-section-head">
+                  <h4>Allowed parts</h4>
+                  <span className="mono muted">{parts.length} part{parts.length === 1 ? "" : "s"} · {fmt(used)} of {fmt(total)}</span>
+                </div>
                 <div className="me-bar" ref={bar} onPointerDown={seekFromBar} style={{ backgroundImage: `url(${media.thumb})` }}>
                   {gaps.map(([a, b], k) => <div key={k} className="me-dim" style={{ left: pct(a), width: pct(b - a) }} />)}
                   {parts.map((p, i) => (
@@ -213,46 +240,33 @@ export function MediaEditor({ media, onSave, onClose }: Props) {
                   ))}
                   <div className="me-head" style={{ left: pct(time) }} />
                 </div>
-                <div className="row wrap">
-                  <button onClick={togglePlay}>{playing ? "⏸ Pause" : `▶ Play part ${active + 1}`}</button>
-                  <button onClick={split} title="Cut the part under the playhead into two">✂ Split at playhead</button>
-                  <button onClick={addPart} title="Add another part in free space">+ Add part</button>
-                  <button className="danger" onClick={remove} disabled={parts.length < 2} title="Remove this part (it will not be used)">🗑 Delete part {active + 1}</button>
+                <div className="me-tools">
+                  <button className="mini-btn" onClick={togglePlay}><Icon name={playing ? "pause" : "play_arrow"} className="accent" />{playing ? "Pause" : `Play part ${active + 1}`}</button>
+                  <button className="mini-btn" onClick={split} title="Cut the part under the playhead into two"><Icon name="content_cut" className="accent" />Split at playhead</button>
+                  <button className="mini-btn" onClick={addPart} title="Add another part in free space"><Icon name="add" className="accent" />Add part</button>
+                  <button className="mini-btn danger" onClick={remove} disabled={parts.length < 2} title="Remove this part (it will not be used)"><Icon name="delete" />Delete part {active + 1}</button>
+                  <span className="mono muted playhead-time">playhead {fmt(time)}</span>
                 </div>
-                <div className="row wrap">
-                  <button onClick={() => update(active, { in: Math.max(bounds(active).lo, Math.min(time, part.out - MIN_PART)) })} title="Start this part at the playhead">[ Start here</button>
-                  <button onClick={() => update(active, { out: Math.min(bounds(active).hi, Math.max(time, part.in + MIN_PART)) })} title="End this part at the playhead">End here ]</button>
-                  <span className="muted">playhead {fmt(time)}</span>
-                </div>
-                <div className="grid2">
-                  <label className="field"><span>Part {active + 1} start (s)</span>
+                <div className="me-times">
+                  <label className="field"><span className="eyebrow">Part {active + 1} start (s)</span>
                     <input type="number" step={0.05} min={bounds(active).lo} max={part.out - MIN_PART} value={round2(part.in)} onChange={(e) => e.target.value !== "" && update(active, { in: Math.min(Math.max(bounds(active).lo, Number(e.target.value)), part.out - MIN_PART) })} /></label>
-                  <label className="field"><span>Part {active + 1} end (s)</span>
+                  <label className="field"><span className="eyebrow">Part {active + 1} end (s)</span>
                     <input type="number" step={0.05} min={part.in + MIN_PART} max={bounds(active).hi} value={round2(part.out)} onChange={(e) => e.target.value !== "" && update(active, { out: Math.max(Math.min(bounds(active).hi, Number(e.target.value)), part.in + MIN_PART) })} /></label>
+                  <button className="mini-btn" onClick={() => update(active, { in: Math.max(bounds(active).lo, Math.min(time, part.out - MIN_PART)) })} title="Start this part at the playhead">[ Start here</button>
+                  <button className="mini-btn" onClick={() => update(active, { out: Math.min(bounds(active).hi, Math.max(time, part.in + MIN_PART)) })} title="End this part at the playhead">End here ]</button>
                 </div>
-                <p className="muted">
-                  {parts.length === 1 ? "Using one part" : `${parts.length} parts, each can be used as its own clip`}: {fmt(used)} of {fmt(total)}.
-                  The planner only picks moments from these parts. Split a clip to use different moments with different framing.
-                </p>
-              </>
+                <p className="muted">The planner only picks moments from these parts. Split a clip to use different moments with different framing.</p>
+              </div>
             )}
-            <h4>Framing{isVideo && parts.length > 1 ? ` for part ${active + 1}` : ""}</h4>
-            <label className="field"><span>Zoom <em>{part.frame.zoom.toFixed(2)}×</em></span>
-              <input type="range" min={1} max={MAX_FRAME_ZOOM} step={0.01} value={part.frame.zoom} onChange={(e) => setFrame({ zoom: Number(e.target.value) })} /></label>
-            <label className="field"><span>Left / right <em>{part.frame.x.toFixed(2)}</em></span>
-              <input type="range" min={-1} max={1} step={0.01} value={part.frame.x} onChange={(e) => setFrame({ x: Number(e.target.value) })} /></label>
-            <label className="field"><span>Up / down <em>{part.frame.y.toFixed(2)}</em></span>
-              <input type="range" min={-1} max={1} step={0.01} value={part.frame.y} onChange={(e) => setFrame({ y: Number(e.target.value) })} /></label>
-            <div className="row"><button onClick={() => update(active, { frame: { zoom: 1, x: 0, y: 0 } })} disabled={isDefaultFrame(part.frame)}>Reset framing</button></div>
-            <p className="muted">Zoom in and drag the picture to keep faces and the subject in view.</p>
           </div>
         </div>
-        {error && <p className="error">{error}</p>}
-        <div className="row end">
-          <button onClick={onClose}>Cancel</button>
-          <button className="primary" onClick={save} disabled={saving}>{saving ? "Saving…" : "Save"}</button>
-        </div>
+        {error && <ErrorBox text={error} onDismiss={() => setError(null)} />}
+        <footer className="sheet-foot">
+          <button className="glass" onClick={onClose}>Cancel</button>
+          <button className="primary" onClick={save} disabled={saving}>{saving ? "Saving…" : "Done"}</button>
+        </footer>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

@@ -8,8 +8,9 @@ async function json<T>(res: Response): Promise<T> {
 
 export interface Loaded { project: Project; media: MediaItem[] }
 
-export async function createProject(file: File): Promise<Loaded> {
+export async function createProject(file: File, title: string): Promise<Loaded> {
   const body = new FormData();
+  body.append("title", title); // fields before the file, so the server sees them
   body.append("file", file);
   return json(await fetch("/api/projects", { method: "POST", body }));
 }
@@ -44,10 +45,10 @@ export const deleteMedia = async (id: string, mediaId: string) =>
   void (await json(await fetch(`/api/projects/${id}/media/${mediaId}`, { method: "DELETE" })));
 
 export interface PlanBody {
-  start: number; end: number; arc: ArcId; seed?: number; photoMix?: number;
+  start: number; end: number; arc: ArcId; seed?: number; photoMix?: number; repeatPhotos?: boolean; orderMode?: "auto" | "manual";
   pins?: { mediaId: string; start: number; end: number; role: "finale" | "opener" }[];
 }
-export interface PlanResult { project: Project; metrics: Record<string, number | boolean> }
+export interface PlanResult { project: Project; metrics: Record<string, number | boolean | null>; notice: string | null }
 
 export async function planProject(id: string, body: PlanBody): Promise<PlanResult> {
   return json(await fetch(`/api/projects/${id}/plan`, {
@@ -64,3 +65,19 @@ export const patchMedia = async (id: string, mediaId: string, patch: MediaPatch)
   json(await fetch(`/api/projects/${id}/media/${mediaId}`, {
     method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch),
   }));
+
+export interface ProjectSummary {
+  id: string; title: string; songName: string; arc: ArcId; reelSeconds: number;
+  clips: number; media: number; thumb: string | null; updatedAt: number;
+}
+export const listProjects = async (): Promise<ProjectSummary[]> => (await json<{ projects: ProjectSummary[] }>(await fetch("/api/projects"))).projects;
+export const renameProject = async (id: string, title: string): Promise<string> =>
+  (await json<{ title: string }>(await fetch(`/api/projects/${id}`, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }),
+  }))).title;
+export const deleteProject = async (id: string) => void (await json(await fetch(`/api/projects/${id}`, { method: "DELETE" })));
+
+export const saveMediaOrder = async (id: string, ids: string[]): Promise<MediaItem[]> =>
+  (await json<{ media: MediaItem[] }>(await fetch(`/api/projects/${id}/media-order`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids }),
+  }))).media;

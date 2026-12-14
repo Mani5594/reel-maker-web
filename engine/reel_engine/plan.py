@@ -175,6 +175,18 @@ def pick_photo_slots(durs, photo_mix, rng):
     return set(sorted(cand, key=lambda i: -weights[i])[:k])
 
 
+def merge_cuts(cuts, n):
+    """Merge neighbouring shots (shortest pairs first, keeping the closing shot) until at most n shots remain."""
+    cuts = list(cuts)
+    while len(cuts) - 1 > max(1, n):
+        d = [cuts[i + 1] - cuts[i] for i in range(len(cuts) - 1)]
+        last = len(d) - 1
+        pairs = [i for i in range(len(d) - 1) if i + 1 != last] or list(range(len(d) - 1))
+        i = min(pairs, key=lambda k: d[k] + d[k + 1])
+        del cuts[i + 1]
+    return cuts
+
+
 def usable_ranges(c):
     """[(lo, hi), ...]: the parts of the clip the user allows the planner to use."""
     if c["kind"] == "photo" or not c.get("segments"):
@@ -187,7 +199,25 @@ def usable_ranges(c):
     return out or [(0.0, c["duration"])]
 
 
-def assign_clips(rel_cuts, clips, song, start, rng, pins=None, photo_mix=0.0):
+def manual_sequence(order, n_slots):
+    """Which clip index goes in each slot when the user chose the order.
+
+    The first and last items open and close the reel; the ones between repeat in order if there are
+    more slots than items. Returns (sequence, number of items that did not fit).
+    """
+    n = len(order)
+    if n == 1:
+        return [order[0]] * n_slots, 0
+    mid = order[1:-1] or order
+    seq = [order[0]]
+    seq += [mid[i % len(mid)] for i in range(max(0, n_slots - 2))]
+    if n_slots >= 2:
+        seq.append(order[-1])
+    seq = seq[:n_slots]
+    return seq, max(0, len(order[1:-1]) - max(0, n_slots - 2))
+
+
+def assign_clips(rel_cuts, clips, song, start, rng, pins=None, photo_mix=0.0, repeat_photos=False, order=None):
     pins = pins or {}
     n_slots = len(rel_cuts) - 1
     durs = [rel_cuts[i + 1] - rel_cuts[i] for i in range(n_slots)]
@@ -197,9 +227,13 @@ def assign_clips(rel_cuts, clips, song, start, rng, pins=None, photo_mix=0.0):
         photo_slots = set(range(n_slots))
     elif has_photo:
         photo_slots = pick_photo_slots(durs, photo_mix, rng)
+        n_photos = sum(1 for c in clips if c["kind"] == "photo")
+        if not repeat_photos and len(photo_slots) > n_photos:  # each photo once: keep the longest slots
+            photo_slots = set(sorted(photo_slots, key=lambda i: -durs[i])[:n_photos])
     else:
         photo_slots = set()
 
+    forced_seq = manual_sequence(order, n_slots)[0] if order else None
     slots, used, counts = [], {}, {}
     prev_ci, run_len, run_max = None, 0, rng.choice([2, 3])
     prev_in_end = None
@@ -212,15 +246,20 @@ def assign_clips(rel_cuts, clips, song, start, rng, pins=None, photo_mix=0.0):
         first, last = i == 0, i == n_slots - 1
         pin = pins.get("finale") if last else pins.get("opener") if first else None
         want = "photo" if i in photo_slots else "video"
+        forced = forced_seq[i] if forced_seq and not pin else None
         cands = []
         for ci, c in enumerate(clips):
             if pin and ci != pin[0]:
                 continue
-            if not pin and c["kind"] != want:
+            if forced is not None and ci != forced:
                 continue
+            if not pin and forced is None and c["kind"] != want:
+                continue
+            if forced is None and c["kind"] == "photo" and not repeat_photos and counts.get(ci, 0) > 0:
+                continue  # each photo is used once unless repeating is allowed
             fits = [(lo, hi) for lo, hi in usable_ranges(c) if hi - lo >= d + 0.1]
             if not fits:
-                continue
+                continue  # (a forced clip that is too short is handled below)
             if c["kind"] == "photo":
                 tvals = [0.0]
             elif pin:  # keep the pinned moment's end (the payoff), trimming/extending its start to fit
@@ -275,13 +314,21 @@ def assign_clips(rel_cuts, clips, song, start, rng, pins=None, photo_mix=0.0):
                         if t_in < ub and t_in + d > ua:
                             sc -= 0.7
                 cands.append((sc, ci, round(t_in, 2), align, mood))
-        if not cands:  # e.g. every clip shorter than the slot: fall back to any clip
+        speed = 1.0
+        if not cands:  # e.g. every clip shorter than the slot: fall back to any clip (the user's pick if forced)
             for ci, c in enumerate(clips):
-                cands.append((-1.0, ci, 0.0 if c["kind"] == "photo" else usable_ranges(c)[0][0] + 0.05, 0.0, 0.0))
+                if forced is not None and ci != forced:
+                    continue
+                lo, hi = max(usable_ranges(c), key=lambda r: r[1] - r[0]) if c["kind"] == "video" else (0.0, 0.0)
+                cands.append((-1.0, ci, 0.0 if c["kind"] == "photo" else lo + 0.05, 0.0, 0.0))
         cands.sort(reverse=True)
         top = cands[:1] if pin else cands[:3]
         sc, ci, t_in, align, mood = rng.choices(top, weights=[max(0.05, c[0] - top[-1][0] + 0.1) for c in top])[0]
         c = clips[ci]
+        if c["kind"] == "video":  # a clip shorter than its slot plays slower (down to half speed) instead of running out
+            lo, hi = max((r for r in usable_ranges(c) if r[0] - 0.06 <= t_in <= r[1]), key=lambda r: r[1] - r[0], default=(0.0, c["duration"]))
+            if hi - t_in < d:
+                speed = round(max(0.5, (hi - t_in) / d), 3)
         if ci == prev_ci:
             run_len += 1
         else:
@@ -301,7 +348,7 @@ def assign_clips(rel_cuts, clips, song, start, rng, pins=None, photo_mix=0.0):
         note = ("photo" if c["kind"] == "photo" else f"action on hit {align:.0%}") + (" · pinned" if pin else "")
         slots.append({
             "id": i + 1, "kind": c["kind"], "mediaId": c["id"], "name": c["name"],
-            "start": round(rel_cuts[i], 3), "dur": round(d, 3), "in": t_in, "speed": 1.0,
+            "start": round(rel_cuts[i], 3), "dur": round(d, 3), "in": t_in, "speed": speed,
             "zoom": zoom, "pan": pan, "pin": "finale" if pin and last else "opener" if pin else None,
             "note": note,
         })
@@ -356,14 +403,37 @@ def assign_fx(slots, rng):
     return slots
 
 
-def make_plan(analysis, clips, start, end, arc, seed, photo_mix=0.0, finale_len=1.8, pins=None):
-    """pins: {"finale"|"opener": (clip_index, src_start, src_end)}"""
+def make_plan(analysis, clips, start, end, arc, seed, photo_mix=0.0, finale_len=1.8, pins=None, repeat_photos=False, order=None):
+    """pins: {"finale"|"opener": (clip_index, src_start, src_end)}; order: clip indices in the user's chosen order"""
     rng = random.Random(seed)
     song = Song(analysis, start, end)
     pins = pins or {}
     if pins.get("finale"):
         finale_len = pins["finale"][2] - pins["finale"][1]
     cuts = plan_cuts(analysis["onsets"], start, end, arc, rng, finale_len, analysis)
-    slots = assign_clips(cuts, clips, song, start, rng, pins, photo_mix)
+    photos = [c for c in clips if c["kind"] == "photo"]
+    has_video = any(c["kind"] == "video" for c in clips)
+    notice = None
+    if not order and not has_video and photos and not repeat_photos and len(cuts) - 1 > len(photos):
+        cuts = merge_cuts(cuts, len(photos))
+        notice = (f"{len(photos)} photo{'s' if len(photos) != 1 else ''} cover {end - start:.0f} s at about "
+                  f"{(end - start) / len(photos):.1f} s each. Tick \"Allow repeating photos\" or add more photos for faster cuts.")
+    slots = assign_clips(cuts, clips, song, start, rng, pins, photo_mix, repeat_photos, order)
     assign_fx(slots, rng)
-    return {"arc": arc, "seed": seed, "range": {"start": start, "end": end}, "layers": slots}
+    if order:
+        n_slots = len(slots)
+        dropped = manual_sequence(order, n_slots)[1]
+        if dropped:
+            notice = (f"Your order has {len(order)} items but this reel only has {n_slots} cuts, so {dropped} in the middle "
+                      f"{'was' if dropped == 1 else 'were'} left out. Choose a faster style, a longer song section or fewer items.")
+        elif len(order) < n_slots:
+            notice = f"Your {len(order)} items fill {n_slots} cuts, so the middle ones repeat in your order."
+    elif has_video and photos and not repeat_photos:
+        wanted = min(max(0, len(slots) - 2), round(photo_mix * len(slots)))
+        if wanted > len(photos):
+            notice = (f"Only {len(photos)} photo{'s' if len(photos) != 1 else ''}, so the reel shows {len(photos)} photo moment"
+                      f"{'s' if len(photos) != 1 else ''} instead of {wanted}. Tick \"Allow repeating photos\" to use more.")
+    result = {"arc": arc, "seed": seed, "range": {"start": start, "end": end}, "layers": slots}
+    if notice:
+        result["notice"] = notice
+    return result

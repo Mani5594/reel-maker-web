@@ -5,6 +5,7 @@
 """
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -27,12 +28,24 @@ def plan(req: dict) -> dict:
     for p in req.get("pins", []):
         if p["mediaId"] in index:
             pins[p["role"]] = (index[p["mediaId"]], float(p["start"]), float(p["end"]))
+    order = [index[m] for m in req.get("order", []) if m in index] or None
     result = make_plan(
         req["song"], clips, float(req["start"]), float(req["end"]), req["arc"], int(req.get("seed", 1)),
-        float(req.get("photoMix", 0.0)), float(req.get("finale", 1.8)), pins,
+        float(req.get("photoMix", 0.0)), float(req.get("finale", 1.8)), pins, bool(req.get("repeatPhotos", False)), order,
     )
     result["metrics"] = evaluate(result, clips, req["song"])
     return result
+
+
+def clean(v):
+    """Replace NaN/Infinity (not valid JSON) with null, recursively."""
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if isinstance(v, dict):
+        return {k: clean(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [clean(x) for x in v]
+    return v
 
 
 def main() -> int:
@@ -41,7 +54,7 @@ def main() -> int:
         return 2
     req = json.loads(Path(sys.argv[2]).read_text())
     out = analyze_media(req) if sys.argv[1] == "analyze-media" else plan(req)
-    json.dump(out, sys.stdout)
+    json.dump(clean(out), sys.stdout, allow_nan=False)
     return 0
 
 

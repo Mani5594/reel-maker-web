@@ -71,11 +71,17 @@ export interface Look {
 export interface Project {
   version: 2;
   id: string;
+  /** the name the user gave this reel project */
+  title?: string;
   song: SongInfo;
   range: { start: number; end: number };
   arc: ArcId;
   /** share of slots that should be photos, 0..1 */
   photoMix: number;
+  /** allow the same photo to appear more than once (default: each photo once) */
+  repeatPhotos?: boolean;
+  /** auto: the planner chooses the order of clips; manual: it follows the order of the media screen */
+  orderMode?: "auto" | "manual";
   seed: number;
   look: Look;
   layers: Layer[];

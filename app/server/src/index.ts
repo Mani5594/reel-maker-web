@@ -1,15 +1,15 @@
 import express from "express";
 import multer from "multer";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { frameFor } from "@reel/composition/src/frame";
 import { DEFAULT_LOOK, type BeatAnalysis, type Frame, type Layer, type Segment, type MediaItem, type Project } from "@reel/composition/src/types";
-import { AUDIO_EXT, MEDIA_ID_RE, PORT, PROJECTS } from "./config";
+import { AUDIO_EXT, ID_RE, MEDIA_ID_RE, PORT, PROJECTS } from "./config";
 import { analyzeSong, engine } from "./engine";
 import { ingest } from "./media";
 import { jobs, startRender } from "./render";
-import { HttpError, loadMedia, loadProject, mediaFile, projectDir, projectFile, writeJson } from "./store";
+import { HttpError, loadMedia, loadProject, mediaFile, projectDir, projectFile, readJson, writeJson } from "./store";
 
 const app = express();
 app.use(express.json({ limit: "10mb" }));
@@ -43,6 +43,7 @@ app.post("/api/projects", songUpload.single("file"), wrap(async (req, res) => {
   if (!file) throw new HttpError(400, "missing file field 'file'");
   const ext = path.extname(file.originalname).toLowerCase();
   if (!AUDIO_EXT.has(ext)) throw new HttpError(400, `unsupported audio type ${ext}`);
+  const title = cleanTitle(req.body?.title) || path.basename(file.originalname, ext);
   const id = randomUUID();
   const dir = projectDir(id);
   await mkdir(path.join(dir, "song"), { recursive: true });
@@ -52,13 +53,50 @@ app.post("/api/projects", songUpload.single("file"), wrap(async (req, res) => {
   const url = `/files/${id}/song/audio${ext}`;
   const start = a.beats[0] ?? 0;
   const project: Project = {
-    version: 2, id,
+    version: 2, id, title,
     song: { src: url, srcOriginal: url, name: file.originalname, ...a },
     range: { start, end: Math.min(a.duration, start + 20) },
     arc: "wave", photoMix: 0.2, seed: 1, look: DEFAULT_LOOK, layers: [],
   };
   await writeJson(path.join(dir, "project.json"), project);
   res.json({ project, media: [] });
+}));
+
+// --- list / rename / delete projects -----------------------------------------------------
+const cleanTitle = (v: unknown) => (typeof v === "string" ? v.trim().replace(/\s+/g, " ").slice(0, 80) : "");
+const mtime = async (f: string) => (await stat(f).catch(() => null))?.mtimeMs ?? 0;
+
+app.get("/api/projects", wrap(async (_req, res) => {
+  const ids = (await readdir(PROJECTS).catch(() => [])).filter((d) => ID_RE.test(d));
+  const rows = await Promise.all(ids.map(async (id) => {
+    const p = await readJson<Project>(projectFile(id));
+    if (!p) return null;
+    const media = await loadMedia(id);
+    const thumb = media.find((m) => m.thumb)?.thumb;
+    return {
+      id, title: p.title || p.song.name.replace(/\.[^.]+$/, ""), songName: p.song.name,
+      arc: p.arc, reelSeconds: +(p.range.end - p.range.start).toFixed(1),
+      clips: p.layers.length, media: media.length, thumb: thumb ?? null,
+      updatedAt: Math.max(await mtime(projectFile(id)), await mtime(mediaFile(id))),
+    };
+  }));
+  res.json({ projects: rows.filter(Boolean).sort((a, b) => b!.updatedAt - a!.updatedAt) });
+}));
+
+app.patch("/api/projects/:id", wrap(async (req, res) => {
+  const id = P(req.params.id);
+  const title = cleanTitle(req.body?.title);
+  if (!title) throw new HttpError(400, "a project needs a name");
+  const project = await loadProject(id);
+  await writeJson(projectFile(id), { ...project, title });
+  res.json({ ok: true, title });
+}));
+
+app.delete("/api/projects/:id", wrap(async (req, res) => {
+  const dir = projectDir(P(req.params.id));
+  await loadProject(P(req.params.id)); // 404 if missing
+  await rm(dir, { recursive: true, force: true });
+  res.json({ ok: true });
 }));
 
 app.get("/api/projects/:id", wrap(async (req, res) => {
@@ -148,6 +186,21 @@ app.patch("/api/projects/:id/media/:mediaId", wrap(async (req, res) => {
   res.json({ media: next, project: updated });
 }));
 
+// the order of the media screen (also the order used when the user picks "My order")
+app.put("/api/projects/:id/media-order", wrap(async (req, res) => {
+  const id = P(req.params.id);
+  const ids = req.body?.ids;
+  if (!Array.isArray(ids) || !ids.every((x) => typeof x === "string")) throw new HttpError(400, "ids must be a list of media ids");
+  const media = await loadMedia(id);
+  const byId = new Map(media.map((m) => [m.id, m]));
+  const seen = new Set<string>();
+  const ordered: MediaItem[] = [];
+  for (const x of ids as string[]) if (byId.has(x) && !seen.has(x)) { seen.add(x); ordered.push(byId.get(x)!); }
+  for (const m of media) if (!seen.has(m.id)) ordered.push(m); // anything not listed keeps its place at the end
+  await writeJson(mediaFile(id), ordered);
+  res.json({ media: ordered });
+}));
+
 app.delete("/api/projects/:id/media/:mediaId", wrap(async (req, res) => {
   const id = P(req.params.id);
   const mediaId = P(req.params.mediaId);
@@ -160,7 +213,7 @@ app.delete("/api/projects/:id/media/:mediaId", wrap(async (req, res) => {
 
 // --- plan --------------------------------------------------------------------------------
 interface PlanBody {
-  start: number; end: number; arc: Project["arc"]; seed?: number; photoMix?: number; finale?: number;
+  start: number; end: number; arc: Project["arc"]; seed?: number; photoMix?: number; repeatPhotos?: boolean; orderMode?: "auto" | "manual"; finale?: number;
   pins?: { mediaId: string; start: number; end: number; role: "finale" | "opener" }[];
 }
 
@@ -181,9 +234,10 @@ app.post("/api/projects/:id/plan", wrap(async (req, res) => {
   const analysed = await engine<{ clips: { id: string }[] }>("analyze-media", { items, cache: path.join(dir, "cache", "clips.json") });
   const segById = new Map(media.map((m) => [m.id, m.segments]));
   const clips = analysed.clips.map((c) => ({ ...c, segments: segById.get(c.id) })); // the user's allowed parts per clip
-  const plan = await engine<{ layers: Omit<Layer, "src" | "srcOriginal">[]; metrics: unknown }>("plan", {
+  const plan = await engine<{ layers: Omit<Layer, "src" | "srcOriginal">[]; metrics: unknown; notice?: string }>("plan", {
     song: project.song, clips, start: body.start, end: body.end, arc: body.arc,
-    seed: body.seed ?? 1, photoMix: body.photoMix ?? 0, finale: body.finale ?? 1.8, pins: body.pins ?? [],
+    seed: body.seed ?? 1, photoMix: body.photoMix ?? 0, repeatPhotos: !!body.repeatPhotos,
+    order: body.orderMode === "manual" ? media.map((m) => m.id) : [], finale: body.finale ?? 1.8, pins: body.pins ?? [],
   });
   const byId = new Map(media.map((m) => [m.id, m]));
   const layers: Layer[] = plan.layers.map((l) => {
@@ -193,10 +247,10 @@ app.post("/api/projects/:id/plan", wrap(async (req, res) => {
   });
   const next: Project = {
     ...project, range: { start: body.start, end: body.end }, arc: body.arc,
-    seed: body.seed ?? 1, photoMix: body.photoMix ?? 0, layers,
+    seed: body.seed ?? 1, photoMix: body.photoMix ?? 0, repeatPhotos: !!body.repeatPhotos, orderMode: body.orderMode === "manual" ? "manual" : "auto", layers,
   };
   await writeJson(projectFile(id), next);
-  res.json({ project: next, metrics: plan.metrics });
+  res.json({ project: next, metrics: plan.metrics, notice: plan.notice ?? null });
 }));
 
 // --- export ------------------------------------------------------------------------------

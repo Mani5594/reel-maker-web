@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { setSourceRange, duplicateLayer, layerFromMedia, moveLayer, pinsFor, replaceMedia, slip, snapTime, splitLayer, timelineIssues, trimLeft, trimRight } from "./ops";
+import { reorderLayers, setSourceRange, duplicateLayer, layerFromMedia, moveLayer, pinsFor, replaceMedia, slip, snapTime, splitLayer, timelineIssues, trimLeft, trimRight } from "./ops";
 import type { Layer, MediaItem } from "./types";
 
 const base = (over: Partial<Layer> = {}): Layer => ({
@@ -140,5 +140,62 @@ describe("snap / pins / issues", () => {
     expect(layerFromMedia(media({ frame }), 1, 5, 20).frame).toEqual(frame);
     expect(replaceMedia(base({}), media({ id: "z", frame })).frame).toEqual(frame);
     expect(layerFromMedia(media(), 1, 5, 20).frame).toBeUndefined();
+  });
+});
+
+describe("reorderLayers", () => {
+  const mk = (id: number, start: number, dur: number, over: Partial<Layer> = {}) =>
+    base({ id, mediaId: `m${id}`, start, dur, in: 1, fx: { ...base().fx, in: { type: "none", dur: 0.2 }, loop: { type: id === 1 ? "bounce" : "none", amp: 0.06 } }, ...over });
+  const layers = [mk(1, 0, 1), mk(2, 1, 0.5), mk(3, 1.5, 2), mk(4, 3.5, 1.5, { pin: "finale" })];
+  const lib = new Map(layers.map((l) => [l.mediaId, media({ id: l.mediaId, duration: 10 })]));
+  const of = (id: string) => lib.get(id);
+
+  it("a clip dropped into another place takes that slot; the cut times stay", () => {
+    const r = reorderLayers(layers, 3, 0, of);
+    const o = [...r].sort((a, b) => a.start - b.start);
+    expect(o.map((l) => l.id)).toEqual([3, 1, 2, 4]);
+    expect(o.map((l) => [l.start, l.dur])).toEqual([[0, 1], [1, 0.5], [1.5, 2], [3.5, 1.5]]);
+  });
+  it("effects belong to the slot, not the clip", () => {
+    const r = reorderLayers(layers, 3, 0, of);
+    expect(r.find((l) => l.id === 3)!.fx.loop.type).toBe("bounce"); // slot 0 had the bounce
+    expect(r.find((l) => l.id === 1)!.fx.loop.type).toBe("none");
+  });
+  it("keeps framing and the source in-point of the moved clip", () => {
+    const f = { zoom: 2, x: 0.5, y: 0 };
+    const r = reorderLayers([mk(1, 0, 1, { frame: f }), mk(2, 1, 1)], 1, 1, of);
+    const c = r.find((l) => l.id === 1)!;
+    expect(c.frame).toEqual(f);
+    expect(c.in).toBe(1);
+    expect(c.start).toBe(1);
+  });
+  it("pulls the in-point back when the new slot is longer than what is left of the source", () => {
+    const short = new Map([["m1", media({ id: "m1", duration: 2.5 })], ["m3", media({ id: "m3", duration: 10 })]]);
+    const r = reorderLayers(layers, 1, 2, (id) => short.get(id));
+    const c = r.find((l) => l.id === 1)!; // slot of length 2 from a 2.5 s clip
+    expect(c.dur).toBe(2);
+    expect(c.in + c.dur).toBeLessThanOrEqual(2.5 + 1e-9);
+  });
+  it("stays inside the part the clip came from when it can", () => {
+    const m = media({ id: "m1", duration: 10, segments: [{ in: 0.5, out: 3 }, { in: 6, out: 9 }] });
+    const r = reorderLayers(layers, 1, 2, (id) => (id === "m1" ? m : of(id))); // slot 2 s long, in=1 => 3 is the segment end
+    const c = r.find((l) => l.id === 1)!;
+    expect(c.in).toBeGreaterThanOrEqual(0.5);
+    expect(c.in + 2).toBeLessThanOrEqual(3 + 1e-9);
+  });
+  it("slows a clip that is shorter than the slot", () => {
+    const tiny = new Map([["m1", media({ id: "m1", duration: 1.5 })]]);
+    const r = reorderLayers(layers, 1, 2, (id) => tiny.get(id) ?? of(id));
+    const c = r.find((l) => l.id === 1)!;
+    expect(c.speed).toBeCloseTo(0.75);
+    expect(c.in).toBe(0);
+  });
+  it("a finale pin is dropped when the clip leaves the end, and an opener pin when it leaves the start", () => {
+    expect(reorderLayers(layers, 4, 0, of).find((l) => l.id === 4)!.pin).toBeNull();
+    expect(reorderLayers(layers, 1, 2, of).find((l) => l.id === 4)!.pin).toBe("finale");
+  });
+  it("same position or unknown clip changes nothing", () => {
+    expect(reorderLayers(layers, 2, 1, of)).toBe(layers);
+    expect(reorderLayers(layers, 99, 0, of)).toBe(layers);
   });
 });

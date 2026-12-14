@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PlayerRef } from "@remotion/player";
 import {
-  FPS, layerEnd, moveLayer, reelDuration, slip, snapTime, sortedLayers, timelineIssues, trimLeft, trimRight,
+  FPS, layerEnd, moveLayer, reelDuration, reorderLayers, slip, snapTime, sortedLayers, timelineIssues, trimLeft, trimRight,
   type Layer, type MediaItem, type Project,
 } from "@reel/composition";
+import { fmt, shortName } from "../components";
+import { Icon } from "../ui/Icon";
+import { Switch } from "../ui/Switch";
 
 export const LABEL_W = 190;
 const SONG_H = 46;
@@ -18,6 +21,10 @@ interface Props {
   player: PlayerRef | null;
   setLive: (layers: Layer[]) => void;
   commit: (base: Layer[]) => void;
+  /** called after a row was dragged to a new place (1-based position); `slowed` = clips that now play slower to fill their slot */
+  /** right-click on a clip */
+  onMenu?: (id: number, x: number, y: number) => void;
+  onReordered?: (info: { position: number; slowed: number }) => void;
 }
 
 type DragMode = "move" | "left" | "right" | "slip";
@@ -45,13 +52,14 @@ function rulerStep(pps: number) {
   return 60;
 }
 
-export function Timeline({ project, layers, media, selectedId, onSelect, player, setLive, commit }: Props) {
+export function Timeline({ project, layers, media, selectedId, onSelect, player, setLive, commit, onReordered, onMenu }: Props) {
   const reelDur = reelDuration(project);
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const [viewW, setViewW] = useState(900);
   const [zoom, setZoom] = useState<number | null>(null); // null = fit to window
   const [snapOn, setSnapOn] = useState(true);
+  const [movingId, setMovingId] = useState<number | null>(null);
 
   useEffect(() => {
     const el = scroller.current;
@@ -147,6 +155,49 @@ export function Timeline({ project, layers, media, selectedId, onSelect, player,
     window.addEventListener("pointerup", onUp, { once: true });
   };
 
+  /** Drag a row up or down: the clip takes the time slot at its new place; the cut times stay on the music. */
+  const startReorder = (e: React.PointerEvent, layer: Layer) => {
+    e.stopPropagation();
+    e.preventDefault();
+    onSelect(layer.id);
+    const base = layers;
+    const n = base.length;
+    const orig = sortedLayers(base).findIndex((l) => l.id === layer.id);
+    let cur = orig;
+    const mediaOf = (id: string) => media.get(id);
+    setMovingId(layer.id);
+    document.body.classList.add("reordering");
+    const onMove = (ev: PointerEvent) => {
+      const rows = content.current?.querySelectorAll<HTMLElement>(".tl-clip-row");
+      const sc = scroller.current;
+      if (!rows?.length) return;
+      if (sc) { // scroll when the pointer nears the top or bottom edge
+        const r = sc.getBoundingClientRect();
+        if (ev.clientY > r.bottom - 24) sc.scrollTop += 12;
+        else if (ev.clientY < r.top + RULER_H + SONG_H + 24) sc.scrollTop -= 12;
+      }
+      const first = rows[0].getBoundingClientRect();
+      const idx = Math.min(n - 1, Math.max(0, Math.floor((ev.clientY - first.top) / first.height)));
+      if (idx !== cur) {
+        cur = idx;
+        setLive(reorderLayers(base, layer.id, idx, mediaOf));
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      document.body.classList.remove("reordering");
+      setMovingId(null);
+      if (cur !== orig) {
+        commit(base);
+        const after = reorderLayers(base, layer.id, cur, mediaOf);
+        const slowed = after.filter((l) => l.speed < (base.find((b) => b.id === l.id)?.speed ?? l.speed) - 1e-6).length;
+        onReordered?.({ position: cur + 1, slowed });
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp, { once: true });
+  };
+
   const step = rulerStep(pps);
   const ticks = Array.from({ length: Math.floor(reelDur / step) + 1 }, (_, i) => i * step);
   const energyPts = useMemo(() => {
@@ -159,20 +210,19 @@ export function Timeline({ project, layers, media, selectedId, onSelect, player,
   return (
     <div className="timeline">
       <div className="tl-toolbar">
-        <b>Timeline</b>
-        <button onClick={() => setZoom(clampPps(pps / 1.4))} aria-label="Zoom out">−</button>
+        <button className="icon-btn sm" onClick={() => setZoom(clampPps(pps / 1.4))} aria-label="Zoom out"><Icon name="remove" /></button>
         <input type="range" min={Math.log(15)} max={Math.log(900)} step={0.01} value={Math.log(pps)} onChange={(e) => setZoom(clampPps(Math.exp(Number(e.target.value))))} aria-label="Time scale" />
-        <button onClick={() => setZoom(clampPps(pps * 1.4))} aria-label="Zoom in">+</button>
-        <button onClick={() => setZoom(null)}>Fit</button>
-        <span className="muted">{pps.toFixed(0)} px/s</span>
-        <label className="muted"><input type="checkbox" checked={snapOn} onChange={(e) => setSnapOn(e.target.checked)} /> Snap to hits &amp; edges</label>
-        <span className="muted hint">Drag = move · edges = trim · Alt+drag = slide the clip's source · Ctrl/⌘+wheel = zoom</span>
+        <button className="icon-btn sm" onClick={() => setZoom(clampPps(pps * 1.4))} aria-label="Zoom in"><Icon name="add" /></button>
+        <button className="mini-btn" onClick={() => setZoom(null)}>Fit</button>
+        <span className="mono muted">{pps.toFixed(0)} px/s</span>
+        <Switch label="Snap to hits & edges" checked={snapOn} onChange={setSnapOn} />
+        <span className="muted hint">Drag the row grip to reorder · Drag clip edges to trim · Alt+drag slides the source · Ctrl/⌘+wheel zooms</span>
       </div>
       <div className="tl-scroll" ref={scroller} onPointerDown={(e) => { if (e.target === e.currentTarget) onSelect(null); }}>
         <div className="tl-content" ref={content} style={{ width: LABEL_W + width + 24 }}>
           {/* ruler */}
           <div className="tl-row tl-ruler" style={{ height: RULER_H }}>
-            <div className="tl-label" style={{ width: LABEL_W }}>time</div>
+            <div className="tl-label" style={{ width: LABEL_W }}><span className="eyebrow">Tracks</span><span className="mono amber">{project.song.bpm} BPM</span></div>
             <div className="tl-track" style={{ width }} onPointerDown={scrub}>
               {ticks.map((t) => (
                 <div key={t} className="tl-tick" style={{ left: t * pps }}><span>{t % 1 === 0 ? `${t}s` : t.toFixed(2)}</span></div>
@@ -184,7 +234,7 @@ export function Timeline({ project, layers, media, selectedId, onSelect, player,
           </div>
           {/* song row */}
           <div className="tl-row" style={{ height: SONG_H }}>
-            <div className="tl-label" style={{ width: LABEL_W }}>♪ {project.song.name}</div>
+            <div className="tl-label song-label" style={{ width: LABEL_W }}><Icon name="music_note" className="amber" /><span className="tl-lname"><b>{project.song.name.replace(/\.[^.]+$/, "")}</b><span className="mono muted">{fmt(project.range.start)} → {fmt(project.range.end)}</span></span></div>
             <div className="tl-track song" style={{ width }} onPointerDown={scrub}>
               <svg width={width} height={SONG_H}><polyline points={energyPts} fill="none" stroke="#ffb454" strokeWidth="1.5" /></svg>
               {hitsRel.map((t) => <div key={t} className="tl-hit" style={{ left: t * pps }} />)}
@@ -197,12 +247,13 @@ export function Timeline({ project, layers, media, selectedId, onSelect, player,
             const sel = l.id === selectedId;
             const w = Math.max(8, l.dur * pps);
             return (
-              <div key={l.id} className={`tl-row ${sel ? "sel" : ""}`} onPointerDown={(e) => { if (e.target === e.currentTarget) onSelect(l.id); }}>
+              <div key={l.id} className={`tl-row tl-clip-row ${sel ? "sel" : ""} ${movingId === l.id ? "moving" : ""}`} onPointerDown={(e) => { if (e.target === e.currentTarget) onSelect(l.id); }}>
                 <div className="tl-label" style={{ width: LABEL_W }} onPointerDown={() => onSelect(l.id)} title={l.name}>
+                  <span className="tl-grip" title="Drag up or down to change the order. The clip takes that slot." aria-label={`Reorder ${l.name}`} onPointerDown={(e) => startReorder(e, l)}><Icon name="drag_indicator" /></span>
                   <span className="tl-num">{i + 1}</span>
                   {m && <img src={m.thumb} alt="" />}
-                  <span className="tl-lname">{l.kind === "photo" ? "🖼 " : ""}{l.name.replace(/^WhatsApp Video /, "")}</span>
-                  {l.pin && <span className="pin" title={`Pinned as ${l.pin}`}>📌</span>}
+                  <span className="tl-lname">{shortName(l.name)}</span>
+                  {l.pin && <span className="pin" title={`Pinned as ${l.pin}`}><Icon name="push_pin" className="accent" /></span>}
                 </div>
                 <div className="tl-track" style={{ width }} onPointerDown={scrub}>
                   {tr.type !== "cut" && (
@@ -211,8 +262,9 @@ export function Timeline({ project, layers, media, selectedId, onSelect, player,
                   <div
                     className={`tl-bar ${l.kind} ${sel ? "sel" : ""}`}
                     style={{ left: l.start * pps, width: w, backgroundImage: m ? `url(${m.thumb})` : undefined }}
-                    onPointerDown={(e) => startDrag(e, l, e.altKey && l.kind === "video" ? "slip" : "move")}
-                    title={`${l.name}\nstart ${l.start.toFixed(2)}s · length ${l.dur.toFixed(2)}s${l.kind === "video" ? ` · source ${l.in.toFixed(2)}s` : ""}`}
+                    onPointerDown={(e) => { if (e.button === 0) startDrag(e, l, e.altKey && l.kind === "video" ? "slip" : "move"); }}
+                    onContextMenu={(e) => { e.preventDefault(); onSelect(l.id); onMenu?.(l.id, e.clientX, e.clientY); }}
+                    title={`${shortName(l.name)}\nstart ${l.start.toFixed(2)} s · length ${l.dur.toFixed(2)} s${l.kind === "video" ? ` · source ${l.in.toFixed(2)} s` : ""}${l.note ? `\n${l.note}` : ""}`}
                   >
                     <div className="tl-handle left" onPointerDown={(e) => startDrag(e, l, "left")} />
                     {w > 56 && (

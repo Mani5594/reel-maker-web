@@ -29,3 +29,6 @@ output/
 .DS_Store
 .env
 .env.*
+
+# Stitch design exports (reference only)
+stitch_reel_maker_studio/

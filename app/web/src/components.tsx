@@ -1,7 +1,7 @@
 import { ARC_INFO, followLengths, type ArcId, type SongInfo } from "@reel/composition";
 
 /** Sparkline of cut speed through the reel (higher = faster cuts). */
-export function ArcCurve({ arc, width = 260, height = 60, song, range }: { arc: ArcId; width?: number; height?: number; song?: SongInfo; range?: { start: number; end: number } }) {
+export function ArcCurve({ arc, width = 320, height = 64, song, range }: { arc: ArcId; width?: number; height?: number; song?: SongInfo; range?: { start: number; end: number } }) {
   const f = ARC_INFO[arc].shotLength;
   const lengths = arc === "follow" && song && range ? followLengths(song, range.start, range.end, 60) : null;
   const pts = Array.from({ length: 61 }, (_, i) => {
@@ -11,10 +11,8 @@ export function ArcCurve({ arc, width = 260, height = 60, song, range }: { arc: 
   });
   return (
     <svg viewBox={`0 0 ${width} ${height}`} width="100%" height={height} aria-label={`${ARC_INFO[arc].label} pacing curve`}>
-      <line x1="0" x2={width} y1={height - 6} y2={height - 6} stroke="#343a4a" />
-      <polyline points={pts.join(" ")} fill="none" stroke="#8fb4ff" strokeWidth="2.5" strokeLinejoin="round" />
-      <text x="2" y="10" fontSize="9" fill="#8b93a7">fast</text>
-      <text x="2" y={height - 9} fontSize="9" fill="#8b93a7">slow</text>
+      <line x1="0" x2={width} y1={height / 2} y2={height / 2} stroke="#2C3347" strokeDasharray="2 4" />
+      <polyline points={pts.join(" ")} fill="none" stroke="#FFB454" strokeWidth="2.2" strokeLinejoin="round" strokeLinecap="round" />
     </svg>
   );
 }
@@ -24,3 +22,6 @@ export const fmt = (s: number) => {
   const r = s - m * 60;
   return `${m}:${r.toFixed(2).padStart(5, "0")}`;
 };
+
+/** "WhatsApp Video 2026-12-08 at 23.48.50.mp4" → "23.48.50.mp4" (other names are left alone). */
+export const shortName = (n: string) => n.replace(/^WhatsApp (Video|Image) \d{4}-\d\d-\d\d at /, "");

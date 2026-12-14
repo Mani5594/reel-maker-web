@@ -1,6 +1,7 @@
 import { frameFor } from "./frame";
 /** Pure timeline editing operations. The editor UI is a thin layer over these. */
 import type { Layer, MediaItem } from "./types";
+import type { Segment } from "./types";
 
 export const MIN_DUR = 0.1;
 const round = (n: number) => Math.round(n * 1000) / 1000;
@@ -144,4 +145,47 @@ export function timelineIssues(layers: Layer[], reelDur: number) {
   }
   if (cover < reelDur - 0.034) gaps.push([cover, reelDur]);
   return { gaps };
+}
+
+/** Keep a clip's source window inside its media (and, when possible, inside the part it was taken from). */
+function fitSource(l: Layer, m: MediaItem | undefined): Layer {
+  if (l.kind !== "video" || !m || !(m.duration > 0)) return l;
+  const span = l.dur * l.speed;
+  const seg: Segment | undefined = m.segments?.find((g) => l.in >= g.in - 0.05 && l.in < g.out);
+  const lo = seg?.in ?? 0;
+  const hi = seg?.out ?? m.duration;
+  if (l.in + span <= hi + 0.01) return l;
+  if (hi - lo >= span) return { ...l, in: round(hi - span) };
+  if (m.duration >= span) return { ...l, in: round(Math.max(0, Math.min(l.in, m.duration - span))) };
+  // the whole video is shorter than the slot: play it slower (down to half speed) rather than run out
+  return { ...l, in: 0, speed: round(Math.max(0.5, m.duration / l.dur)) };
+}
+
+/**
+ * Move a clip to another position in the order. The cut times (slots) stay where they are, so the edit
+ * stays on the music: the clip takes the slot's start, length and effects, and the clips in between
+ * shift by one place. A pin only stays if the clip is still at that end of the reel.
+ */
+export function reorderLayers(layers: Layer[], id: number, toIndex: number, mediaOf: (mediaId: string) => MediaItem | undefined): Layer[] {
+  const order = sortedLayers(layers);
+  const from = order.findIndex((l) => l.id === id);
+  if (from < 0) return layers;
+  const to = Math.min(Math.max(0, toIndex), order.length - 1);
+  if (from === to) return layers;
+  const seq = [...order];
+  seq.splice(to, 0, seq.splice(from, 1)[0]);
+  const byId = new Map<number, Layer>();
+  seq.forEach((l, k) => {
+    const slot = order[k];
+    if (slot.id === l.id) { byId.set(l.id, l); return; }
+    const placed = fitSource({ ...l, start: slot.start, dur: slot.dur, fx: slot.fx }, mediaOf(l.mediaId));
+    byId.set(l.id, placed);
+  });
+  const n = seq.length;
+  return layers.map((l) => {
+    const x = byId.get(l.id) ?? l;
+    const k = seq.findIndex((s) => s.id === l.id);
+    const keep = (x.pin === "opener" && k === 0) || (x.pin === "finale" && k === n - 1);
+    return x.pin && !keep ? { ...x, pin: null } : x;
+  });
 }

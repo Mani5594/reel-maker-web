@@ -27,7 +27,10 @@ def evaluate(plan, clips, analysis):
             targets.append(target_energy(song, a, d))
             mid_in += ws[0]["act"] > 0.6 and d >= 1.0
             mid_out += ws[-1]["act"] > 0.6 and d >= 1.0
-    corr = float(np.corrcoef(acts, targets)[0, 1]) if len(acts) > 2 else float("nan")
+    corr = None  # undefined without videos, or when activity/target are constant (e.g. photos only)
+    if len(acts) > 2 and np.std(acts) > 1e-9 and np.std(targets) > 1e-9:
+        c = float(np.corrcoef(acts, targets)[0, 1])
+        corr = round(c, 2) if np.isfinite(c) else None
     ids = [s["mediaId"] for s in layers]
     clusters = [by_id[i].get("cluster") for i in ids]
     contiguous = all(abs(b["start"] - (a["start"] + a["dur"])) < 0.02 for a, b in zip(layers, layers[1:]))
@@ -35,7 +38,7 @@ def evaluate(plan, clips, analysis):
         "layers": len(layers),
         "photos": len(layers) - len(videos),
         "peak_on_hit_%": round(100 * aligned / max(1, len(videos)), 0),
-        "mood_corr": round(corr, 2),
+        "mood_corr": corr,
         "enter_mid_move(long)": int(mid_in), "leave_mid_move(long)": int(mid_out),
         "clip_switches": sum(1 for x, y in zip(ids, ids[1:]) if x != y),
         "scene_switches": sum(1 for x, y in zip(clusters, clusters[1:]) if x != y),
